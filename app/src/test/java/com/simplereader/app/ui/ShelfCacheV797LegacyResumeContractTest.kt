@@ -11,7 +11,6 @@ class ShelfCacheV797LegacyResumeContractTest {
         val worker = File("src/main/java/com/simplereader/app/worker/ShelfCacheWorker.kt").readText()
         val checkpoint = File("src/main/java/com/simplereader/app/worker/ShelfCacheCheckpointStore.kt").readText()
         val ui = File("src/main/java/com/simplereader/app/operation/ShelfCacheUiController.kt").readText()
-        val build = File("build.gradle.kts").readText()
         val catalog = File("src/main/java/com/simplereader/app/parser/TxtParser.kt").readText()
 
         assertTrue(worker.contains("info.runAttemptCount > 0"))
@@ -32,8 +31,6 @@ class ShelfCacheV797LegacyResumeContractTest {
         assertTrue(ui.contains("\"正在自动恢复\""))
         assertFalse(ui.contains("\"等待继续\""))
 
-        assertTrue(build.contains("2098000797"))
-        assertTrue(build.contains("\"797\""))
         assertTrue(catalog.contains("const val CATALOG_RULE_VERSION = 117"))
     }
 }

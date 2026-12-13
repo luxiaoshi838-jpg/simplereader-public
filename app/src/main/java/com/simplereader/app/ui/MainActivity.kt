@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -65,6 +64,7 @@ import com.simplereader.app.data.repository.FolderGrouping
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -442,7 +442,7 @@ class MainActivity : AppCompatActivity() {
                 bookGroupRepository.getAllGroups()
             ) { bookList, groupList ->
                 bookList to groupList
-            }.collectLatest { (bookList, groupList) ->
+            }.distinctUntilChanged().collectLatest { (bookList, groupList) ->
                 books = bookList
                 groups = groupList
                 updateUI()
@@ -559,10 +559,10 @@ class MainActivity : AppCompatActivity() {
         val booksByGroup = visibleBooks.groupBy { it.groupId }
         val topLevelItems = mutableListOf<Pair<Long, ShelfRenderItem>>()
         groups.mapNotNull { group ->
-            val groupBooks = booksByGroup[group.id].orEmpty().sortedByDescending(::activityTime)
+            val groupBooks = booksByGroup[group.id].orEmpty()
             if (groupBooks.isEmpty()) null else group to groupBooks
         }.forEach { (group, groupBooks) ->
-            topLevelItems += groupBooks.maxOf(::activityTime) to ShelfRenderItem.GroupItem(group, groupBooks)
+            topLevelItems += activityTime(groupBooks.first()) to ShelfRenderItem.GroupItem(group, groupBooks)
         }
         booksByGroup[null].orEmpty().forEach { book ->
             topLevelItems += activityTime(book) to ShelfRenderItem.BookItem(book)
@@ -606,7 +606,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildGroupListCard(group: BookGroup, groupBooks: List<ShelfBookItem>): View {
-        val sortedBooks = groupBooks.sortedByDescending(::activityTime)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -617,7 +616,7 @@ class MainActivity : AppCompatActivity() {
             rowCount = 2
             setPadding(dp(4), dp(4), dp(4), dp(4))
             setBackgroundColor(Color.rgb(232, 229, 220))
-            val previewBooks = sortedBooks.take(4)
+            val previewBooks = groupBooks.take(4)
             repeat(4) { index ->
                 val book = previewBooks.getOrNull(index)
                 val child = if (book != null) {
@@ -643,13 +642,13 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(ReaderAppearance.shelfTextColor(this@MainActivity))
             })
             addView(TextView(this@MainActivity).apply {
-                text = "共 ${sortedBooks.size} 本"
+                text = "共 ${groupBooks.size} 本"
                 textSize = 13f
                 setTextColor(ReaderAppearance.shelfSecondaryTextColor(this@MainActivity))
             })
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.setOnClickListener {
-            if (shelfSelectionMode) toggleShelfGroupSelection(group.id) else showGroupBooksV2(group, sortedBooks)
+            if (shelfSelectionMode) toggleShelfGroupSelection(group.id) else showGroupBooksV2(group, groupBooks)
         }
         card.setOnLongClickListener {
             enterShelfSelectionMode()
@@ -698,14 +697,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildGroupCard(group: BookGroup, groupBooks: List<ShelfBookItem>): View {
-        val sortedBooks = groupBooks.sortedByDescending(::activityTime)
         val card = createShelfCard()
         val cover = GridLayout(this).apply {
             columnCount = 2
             rowCount = 2
             setPadding(dp(6), dp(6), dp(6), dp(6))
             setBackgroundColor(Color.rgb(232, 229, 220))
-            val previewBooks = sortedBooks.take(4)
+            val previewBooks = groupBooks.take(4)
             repeat(4) { index ->
                 val preview = previewBooks.getOrNull(index)
                 val child = if (preview != null) {
@@ -729,7 +727,7 @@ class MainActivity : AppCompatActivity() {
             maxLines = 2
         })
         card.addView(TextView(this).apply {
-            text = "共 ${sortedBooks.size} 本"
+            text = "共 ${groupBooks.size} 本"
             textSize = 14f
             setTextColor(ReaderAppearance.shelfSecondaryTextColor(this@MainActivity))
         })
@@ -737,7 +735,7 @@ class MainActivity : AppCompatActivity() {
             if (shelfSelectionMode) {
                 toggleShelfGroupSelection(group.id)
             } else {
-                showGroupBooksV2(group, sortedBooks)
+                showGroupBooksV2(group, groupBooks)
             }
         }
         card.setOnLongClickListener {
@@ -848,9 +846,9 @@ class MainActivity : AppCompatActivity() {
                         runCatching {
                             StructuredBookCache.coverFile(this@MainActivity, book.id)
                                 ?.takeIf { it.isFile }
-                                ?.let(::decodeShelfCoverFile)
+                                ?.let { BookCoverAssets.decodeFile(it.absolutePath) }
                                 ?: contentResolver.openInputStream(Uri.parse(book.filePath))?.use { input ->
-                                    EpubParser.readCoverImage(input)?.let(::decodeShelfCoverBytes)
+                                    EpubParser.readCoverImage(input)?.let(BookCoverAssets::decodeBytes)
                                 }
                         }.getOrNull()
                     }
@@ -864,32 +862,6 @@ class MainActivity : AppCompatActivity() {
             job.invokeOnCompletion { shelfCoverJobs.remove(job) }
         }
         return frame
-    }
-
-    private fun decodeShelfCoverFile(file: File): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        return BitmapFactory.decodeFile(
-            file.absolutePath,
-            BitmapFactory.Options().apply { inSampleSize = shelfCoverSample(bounds.outWidth, bounds.outHeight) }
-        )
-    }
-
-    private fun decodeShelfCoverBytes(bytes: ByteArray): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        return BitmapFactory.decodeByteArray(
-            bytes, 0, bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = shelfCoverSample(bounds.outWidth, bounds.outHeight) }
-        )
-    }
-
-    private fun shelfCoverSample(width: Int, height: Int): Int {
-        var sample = 1
-        while (width / sample > 384 || height / sample > 512) sample *= 2
-        return sample.coerceAtLeast(1)
     }
 
     private fun wrapSelectableShelfCard(card: LinearLayout, selected: Boolean): FrameLayout {

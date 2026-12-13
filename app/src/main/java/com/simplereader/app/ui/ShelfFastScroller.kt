@@ -23,7 +23,7 @@ import kotlin.math.max
  * - at rest, only a tiny position marker is shown on that edge;
  * - after real vertical movement, a 28dp x 52dp (minimum viewport permitting) floating pill appears;
  * - the pill is drawn in onDrawOver(), above books/groups, and intentionally overlaps the content;
- * - only the expanded visible pill can start a fast-scroll drag;
+ * - fast-scroll drags start at the right edge of the expanded pill, outside the book grid;
  * - no platform scrollbar API is touched (Android 35 startup-safety requirement from v773).
  */
 class ShelfFastScroller private constructor(
@@ -59,7 +59,7 @@ class ShelfFastScroller private constructor(
     private val collapsedThumbHeight = 24f * density
     private val gripWidth = 13f * density
     private val gripGap = 6f * density
-    private val thumbHorizontalTouchPadding = 4f * density
+    private val minimumEdgeTouchWidth = 12f * density
     private val thumbVerticalTouchPadding = max(
         8f * density,
         ViewConfiguration.get(recyclerView.context).scaledTouchSlop.toFloat()
@@ -72,7 +72,7 @@ class ShelfFastScroller private constructor(
     private val deactivateRunnable = Runnable {
         if (!draggingThumb && recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
             thumbActive = false
-            recyclerView.invalidateItemDecorations()
+            recyclerView.postInvalidateOnAnimation()
         }
     }
 
@@ -86,7 +86,7 @@ class ShelfFastScroller private constructor(
                 thumbActive = false
                 draggingThumb = false
                 rv.removeCallbacks(deactivateRunnable)
-                rv.invalidateItemDecorations()
+                rv.postInvalidateOnAnimation()
                 return
             }
             when (newState) {
@@ -189,12 +189,13 @@ class ShelfFastScroller private constructor(
     override fun onTouchEvent(rv: RecyclerView, event: MotionEvent) {
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE -> if (draggingThumb) scrollFromFinger(event.y)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (draggingThumb) {
-                scrollFromFinger(event.y)
-                draggingThumb = false
-                rv.parent?.requestDisallowInterceptTouchEvent(false)
-                scheduleDeactivate()
-                rv.invalidateItemDecorations()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (draggingThumb) {
+                    draggingThumb = false
+                    rv.parent?.requestDisallowInterceptTouchEvent(false)
+                    scheduleDeactivate()
+                    rv.postInvalidateOnAnimation()
+                }
             }
         }
     }
@@ -207,7 +208,7 @@ class ShelfFastScroller private constructor(
         if (recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE && !draggingThumb) {
             scheduleDeactivate()
         }
-        recyclerView.invalidateItemDecorations()
+        recyclerView.postInvalidateOnAnimation()
     }
 
     private fun scheduleDeactivate() {
@@ -224,7 +225,7 @@ class ShelfFastScroller private constructor(
         recyclerView.parent?.requestDisallowInterceptTouchEvent(true)
         recyclerView.stopScroll()
         dragOffset = (y - thumbRect.top).coerceIn(0f, geometry.thumbHeight)
-        recyclerView.invalidateItemDecorations()
+        recyclerView.postInvalidateOnAnimation()
     }
 
     private fun scrollFromFinger(y: Float) {
@@ -237,20 +238,16 @@ class ShelfFastScroller private constructor(
         val delta = targetOffset - currentOffset
         if (delta != 0) recyclerView.scrollBy(0, delta)
         thumbActive = true
-        recyclerView.invalidateItemDecorations()
+        recyclerView.postInvalidateOnAnimation()
     }
 
     private fun isOnVisibleThumb(x: Float, y: Float): Boolean {
         val geometry = geometry() ?: return false
         updateThumbRect(geometry)
-        // V783 intentionally allows the active hit target to overlap the right-most book/group.
-        val hitRect = RectF(
-            (thumbRect.left - thumbHorizontalTouchPadding).coerceAtLeast(0f),
-            thumbRect.top - thumbVerticalTouchPadding,
-            (thumbRect.right + thumbHorizontalTouchPadding).coerceAtMost(recyclerView.width.toFloat()),
-            thumbRect.bottom + thumbVerticalTouchPadding
-        )
-        return hitRect.contains(x, y)
+        val edgeStart = recyclerView.width - max(recyclerView.paddingRight.toFloat(), minimumEdgeTouchWidth)
+        return x >= edgeStart && x < recyclerView.width &&
+            y >= thumbRect.top - thumbVerticalTouchPadding &&
+            y < thumbRect.bottom + thumbVerticalTouchPadding
     }
 
     private fun updateThumbRect(geometry: ScrollGeometry) {

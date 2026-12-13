@@ -1,10 +1,11 @@
 package com.simplereader.app.ui
 
 import android.content.Intent
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +19,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.room.withTransaction
 import com.simplereader.app.data.cache.StructuredBookCache
@@ -26,9 +29,12 @@ import com.simplereader.app.data.model.ShelfBookItem
 import com.simplereader.app.data.repository.BookRepository
 import com.simplereader.app.parser.EpubParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 class GroupBooksActivity : AppCompatActivity() {
@@ -152,6 +158,7 @@ class GroupBooksActivity : AppCompatActivity() {
             addView(RecyclerView(this@GroupBooksActivity).apply {
                 layoutManager = GridLayoutManager(this@GroupBooksActivity, 3)
                 adapter = this@GroupBooksActivity.adapter
+                itemAnimator = null
                 ShelfFastScroller.attach(this)
                 clipToPadding = false
                 setPadding(dp(16), dp(8), dp(16), dp(18))
@@ -416,26 +423,39 @@ class GroupBooksActivity : AppCompatActivity() {
         private val isSelected: (Long) -> Boolean,
         private val onOpen: (ShelfBookItem) -> Unit,
         private val onLongPress: (ShelfBookItem) -> Unit
-    ) : RecyclerView.Adapter<GroupBookAdapter.BookViewHolder>() {
-        private val books = mutableListOf<ShelfBookItem>()
+    ) : ListAdapter<ShelfBookItem, GroupBookAdapter.BookViewHolder>(
+        object : DiffUtil.ItemCallback<ShelfBookItem>() {
+            override fun areItemsTheSame(oldItem: ShelfBookItem, newItem: ShelfBookItem) =
+                oldItem.id == newItem.id
 
-        fun submit(items: List<ShelfBookItem>) {
-            books.clear()
-            books.addAll(items)
-            notifyDataSetChanged()
+            override fun areContentsTheSame(oldItem: ShelfBookItem, newItem: ShelfBookItem) =
+                oldItem == newItem
         }
+    ) {
+        private val coverCache = object : LruCache<Pair<Long, String>, Bitmap>(12 * 1024) {
+            override fun sizeOf(key: Pair<Long, String>, value: Bitmap): Int =
+                (value.byteCount / 1024).coerceAtLeast(1)
+        }
+        private val coverLoads = Semaphore(3)
+
+        fun submit(items: List<ShelfBookItem>) = submitList(items)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): BookViewHolder =
-            BookViewHolder(BookCardView(parent))
+            BookViewHolder(BookCardView(parent, coverCache, coverLoads))
 
         override fun onBindViewHolder(holder: BookViewHolder, position: Int) {
-            val book = books[position]
+            val book = getItem(position)
             holder.bind(book, isSelectionMode(), isSelected(book.id), onOpen, onLongPress)
         }
 
-        override fun getItemCount(): Int = books.size
+        override fun onViewRecycled(holder: BookViewHolder) {
+            holder.recycle()
+            super.onViewRecycled(holder)
+        }
 
         class BookViewHolder(private val view: BookCardView) : RecyclerView.ViewHolder(view) {
+            fun recycle() = view.recycle()
+
             fun bind(
                 book: ShelfBookItem,
                 selectionMode: Boolean,
@@ -453,13 +473,18 @@ class GroupBooksActivity : AppCompatActivity() {
         }
     }
 
-    private class BookCardView(parent: ViewGroup) : FrameLayout(parent.context) {
+    private class BookCardView(
+        parent: ViewGroup,
+        private val coverCache: LruCache<Pair<Long, String>, Bitmap>,
+        private val coverLoads: Semaphore
+    ) : FrameLayout(parent.context) {
         private val content = LinearLayout(context)
         private val coverFallback = TextView(context)
         private val coverImage = ImageView(context)
         private val progress = TextView(context)
         private val selectionMark = TextView(context)
-        private var boundBookId: Long = -1L
+        private var boundCoverKey: Pair<Long, String>? = null
+        private var coverJob: Job? = null
 
         init {
             layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT)
@@ -506,40 +531,54 @@ class GroupBooksActivity : AppCompatActivity() {
         }
 
         fun bind(book: ShelfBookItem, selectionMode: Boolean, selected: Boolean) {
-            boundBookId = book.id
             coverFallback.text = book.title.take(22)
-            coverFallback.background = BookCoverAssets.drawable(
-                context = context,
-                format = book.format,
-                radiusPx = dp(5).toFloat()
-            )
-            coverFallback.visibility = View.VISIBLE
-            coverImage.visibility = View.GONE
-            coverImage.setImageDrawable(null)
             coverImage.contentDescription = "\u5c01\u9762 ${book.title}"
             progress.text = "\u5df2\u8bfb ${book.progressPercent()}%"
             progress.setTextColor(ReaderAppearance.shelfSecondaryTextColor(context))
             updateSelection(selectionMode, selected)
 
+            val key = book.id to book.filePath
+            if (boundCoverKey == key) return
+            recycle()
+            boundCoverKey = key
+            coverFallback.background = BookCoverAssets.drawable(context, book.format, dp(5).toFloat())
             if (!book.format.equals("EPUB", ignoreCase = true)) return
-            val activity = context as? AppCompatActivity ?: return
-            activity.lifecycleScope.launch {
-                val bitmap = withContext(Dispatchers.IO) {
-                    runCatching {
-                        StructuredBookCache.coverFile(context, book.id)
-                            ?.takeIf { it.isFile }
-                            ?.let { BitmapFactory.decodeFile(it.absolutePath) }
-                            ?: context.contentResolver.openInputStream(Uri.parse(book.filePath))?.use { input ->
-                                EpubParser.readCoverImage(input)?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-                            }
-                    }.getOrNull()
-                }
-                if (boundBookId == book.id && bitmap != null) {
-                    coverImage.setImageBitmap(bitmap)
-                    coverImage.visibility = View.VISIBLE
-                    coverFallback.visibility = View.GONE
-                }
+
+            coverCache.get(key)?.let {
+                showCover(it)
+                return
             }
+            val activity = context as? AppCompatActivity ?: return
+            coverJob = activity.lifecycleScope.launch {
+                val bitmap = withContext(Dispatchers.IO) {
+                    coverLoads.withPermit {
+                        coverCache.get(key) ?: runCatching {
+                            StructuredBookCache.coverFile(context, book.id)
+                                ?.takeIf { it.isFile }
+                                ?.let { BookCoverAssets.decodeFile(it.absolutePath) }
+                                ?: context.contentResolver.openInputStream(Uri.parse(book.filePath))?.use { input ->
+                                    EpubParser.readCoverImage(input)?.let(BookCoverAssets::decodeBytes)
+                                }
+                        }.getOrNull()?.also { coverCache.put(key, it) }
+                    }
+                }
+                if (boundCoverKey == key && bitmap != null) showCover(bitmap)
+            }
+        }
+
+        fun recycle() {
+            coverJob?.cancel()
+            coverJob = null
+            boundCoverKey = null
+            coverImage.setImageDrawable(null)
+            coverImage.visibility = View.GONE
+            coverFallback.visibility = View.VISIBLE
+        }
+
+        private fun showCover(bitmap: Bitmap) {
+            coverImage.setImageBitmap(bitmap)
+            coverImage.visibility = View.VISIBLE
+            coverFallback.visibility = View.GONE
         }
 
         private fun updateSelection(selectionMode: Boolean, selected: Boolean) {

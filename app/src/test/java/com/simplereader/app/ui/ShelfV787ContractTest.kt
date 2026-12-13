@@ -12,7 +12,8 @@ class ShelfV787ContractTest {
 
     @Test fun `top-level groups and books share one activity sort`() {
         assertTrue(main.contains("val topLevelItems = mutableListOf<Pair<Long, ShelfRenderItem>>()"))
-        assertTrue(main.contains("topLevelItems += groupBooks.maxOf(::activityTime) to ShelfRenderItem.GroupItem"))
+        assertTrue(main.contains(".sortedByDescending(::activityTime)"))
+        assertTrue(main.contains("topLevelItems += activityTime(groupBooks.first()) to ShelfRenderItem.GroupItem"))
         assertTrue(main.contains("topLevelItems += activityTime(book) to ShelfRenderItem.BookItem(book)"))
         assertTrue(main.contains("compareByDescending<Pair<Long, ShelfRenderItem>> { it.first }"))
     }

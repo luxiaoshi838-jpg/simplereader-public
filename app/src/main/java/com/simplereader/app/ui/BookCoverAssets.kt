@@ -29,6 +29,25 @@ object BookCoverAssets {
         )
 
     fun clearMemoryCache() = CoverBitmapCache.clear()
+
+    fun decodeFile(path: String): Bitmap? = decodeThumbnail { options ->
+        BitmapFactory.decodeFile(path, options)
+    }
+
+    fun decodeBytes(bytes: ByteArray): Bitmap? = decodeThumbnail { options ->
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }
+
+    private fun decodeThumbnail(decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        decode(options)
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
+        var sample = 1
+        while (options.outWidth / sample > 384 || options.outHeight / sample > 512) sample *= 2
+        options.inJustDecodeBounds = false
+        options.inSampleSize = sample
+        return decode(options)
+    }
 }
 
 private object CoverBitmapCache {
