@@ -5,11 +5,7 @@ import android.graphics.PointF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
-import android.text.SpannableString
-import android.text.Spanned
 import android.text.TextUtils
-import android.text.style.RelativeSizeSpan
-import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
@@ -546,12 +542,8 @@ class ReadiumEpubActivity :
                     val toc = flatToc(publication?.tableOfContents.orEmpty())
                     val currentHref = currentLocator?.href.orEmpty()
                     val highlightedIndex = toc.indexOfLast { it.link.href == currentHref }.coerceAtLeast(0)
-                    val labels = if (toc.isEmpty()) {
-                        listOf("暂无目录")
-                    } else {
-                        toc.mapIndexed { index, item -> tocLabel(index, item, index == highlightedIndex) }
-                    }
-                    listView.adapter = boundedLineAdapter(labels, highlightedIndex, 2)
+                    val rows = toc.mapIndexed(::tocRow).ifEmpty { listOf(ReaderCatalogRow("暂无目录")) }
+                    listView.adapter = ReaderCatalogAdapter(this@ReadiumEpubActivity, rows, highlightedIndex, 16f)
                     if (highlightedIndex >= 0) listView.post { listView.setSelection(highlightedIndex) }
                     listView.setOnItemClickListener { _, _, which, _ ->
                         toc.getOrNull(which)?.let { item ->
@@ -822,16 +814,11 @@ class ReadiumEpubActivity :
             listOf(TocItem(link, depth)) + flatToc(link.children, depth + 1)
         }
 
-    private fun tocLabel(index: Int, item: TocItem, highlighted: Boolean): CharSequence {
+    private fun tocRow(index: Int, item: TocItem): ReaderCatalogRow {
         val total = positions.size.coerceAtLeast(1)
         val page = "${pageNumberForLink(item.link).coerceIn(1, total)}/$total"
-        val label = "${"  ".repeat(item.depth.coerceIn(0, 8))}${item.link.title ?: "章节 ${index + 1}"}\n$page"
-        if (!highlighted) return label
-        return SpannableString(label).apply {
-            val titleEnd = label.indexOf('\n').let { if (it >= 0) it else label.length }
-            setSpan(StyleSpan(Typeface.BOLD), 0, titleEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            setSpan(RelativeSizeSpan(1.18f), 0, titleEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
+        val title = "${"  ".repeat(item.depth.coerceIn(0, 8))}${item.link.title ?: "章节 ${index + 1}"}"
+        return ReaderCatalogRow(title, page)
     }
 
     private fun bookmarkListLabel(bookmark: Bookmark): String =

@@ -13,8 +13,6 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
-import android.text.style.RelativeSizeSpan
-import android.text.style.StyleSpan
 import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.Gravity
@@ -1704,16 +1702,11 @@ class ReaderActivity : AppCompatActivity() {
                     }
                     val currentChapter = paged.pages.getOrNull(currentPageIndex)?.chapterIndex ?: 0
                     val highlighted = visible.indexOfFirst { it.first == currentChapter }
-                    val labels = visible.map { (chapterIndex, chapter) ->
+                    val rows = visible.map { (chapterIndex, chapter) ->
                         val page = paged.firstPageOfChapter(chapterIndex)
-                        val label = "${chapter.title}\n第 ${page + 1}/${paged.pages.size} 页"
-                        if (chapterIndex != currentChapter) label else SpannableString(label).apply {
-                            val end = label.indexOf('\n').let { if (it < 0) label.length else it }
-                            setSpan(StyleSpan(Typeface.BOLD), 0, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                            setSpan(RelativeSizeSpan(1.18f), 0, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        }
-                    }.ifEmpty { listOf("暂无目录") }
-                    listView.adapter = adapter(labels, highlighted)
+                        ReaderCatalogRow(chapter.title, "第 ${page + 1}/${paged.pages.size} 页")
+                    }.ifEmpty { listOf(ReaderCatalogRow("暂无目录")) }
+                    listView.adapter = ReaderCatalogAdapter(this@ReaderActivity, rows, highlighted)
                     if (highlighted >= 0) listView.post { listView.setSelection(highlighted) }
                     listView.setOnItemClickListener { _, _, which, _ ->
                         visible.getOrNull(which)?.let { (chapterIndex, _) ->
