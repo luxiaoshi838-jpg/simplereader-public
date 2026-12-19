@@ -3,12 +3,17 @@ package com.simplereader.app.ui
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import androidx.room.withTransaction
 import com.simplereader.app.data.cache.StructuredBookCache
 import com.simplereader.app.data.db.SimpleReaderDatabase
 import com.simplereader.app.data.entity.Book
 import com.simplereader.app.reader.page.PageCacheStore
+import com.simplereader.app.reader.ReaderDocumentLoader
+import kotlinx.coroutines.ensureActive
 import java.io.File
+import java.io.InputStream
+import kotlin.coroutines.coroutineContext
 
 object ExternalBookStore {
     const val STATUS_PENDING = "EXTERNAL_PENDING"
@@ -17,7 +22,8 @@ object ExternalBookStore {
 
     data class Prepared(val bookId: Long, val pendingDecision: Boolean)
 
-    suspend fun prepare(context: Context, database: SimpleReaderDatabase, uri: Uri): Prepared {
+    suspend fun prepare(context: Context, database: SimpleReaderDatabase, uri: Uri, intentType: String? = null): Prepared {
+        require(uri.scheme == "content") { "来源应用需要通过系统分享书籍文件" }
         val resolver = context.contentResolver
         var displayName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
             ?: "外部书籍"
@@ -33,51 +39,94 @@ object ExternalBookStore {
                     }
                 }
         }
-        val mime = resolver.getType(uri).orEmpty()
+        val types = setOf(runCatching { resolver.getType(uri) }.getOrNull(), intentType)
+            .mapNotNull { it?.substringBefore(';')?.trim()?.lowercase() }
         val format = when {
             displayName.endsWith(".txt", true) -> "TXT"
             displayName.endsWith(".epub", true) -> "EPUB"
-            mime.equals("text/plain", true) -> "TXT"
-            mime.equals("application/epub+zip", true) -> "EPUB"
+            "application/epub+zip" in types -> "EPUB"
+            "text/plain" in types || "text/*" in types -> "TXT"
             else -> error("简阅当前只能从其他应用打开 TXT 或 EPUB 文件")
         }
-        if (!displayName.contains('.')) displayName += ".${format.lowercase()}"
+        if (!displayName.endsWith(".${format.lowercase()}", true)) displayName += ".${format.lowercase()}"
 
         val dao = database.bookDao()
-        if (size != null) {
-            dao.getByFileNameAndSize(displayName, size!!)?.let { existing ->
-                if (existing.fileStatus != STATUS_PENDING) return Prepared(existing.id, false)
-            }
-        }
-
         cleanupStale(context, database)
         val directory = managedDirectory(context).apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").take(120)
         val target = directory.resolve("${System.currentTimeMillis()}_${System.nanoTime()}_$safeName")
-        resolver.openInputStream(uri)?.use { input ->
-            target.outputStream().buffered().use { output -> input.copyTo(output) }
-        } ?: error("无法读取外部文件")
-        if (!target.isFile || target.length() <= 0L) {
-            target.delete()
-            error("外部文件为空或复制失败")
+        var keepCopy = false
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                target.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+            } ?: error("无法读取外部文件")
+            check(target.length() > 0L) { "外部文件为空或复制失败" }
+            check(size == null || size == 0L || size == target.length()) { "外部文件复制不完整" }
+
+            val existing = dao.getByFileNameAndSize(displayName, target.length())
+            if (existing != null && existing.fileStatus == "AVAILABLE") {
+                val source = ReaderDocumentLoader.resolveDocument(context, existing)
+                if (source != null && matchesExisting(context, source, target)) return Prepared(existing.id, false)
+            }
+
+            val book = Book(
+                title = displayName.removeSuffixIgnoreCase(".txt").removeSuffixIgnoreCase(".epub"),
+                filePath = target.absolutePath,
+                format = format,
+                groupId = null,
+                fileName = displayName,
+                fileSize = target.length(),
+                lastModified = target.lastModified().takeIf { it > 0L },
+                fileStatus = STATUS_PENDING
+            )
+            val id = dao.insert(book)
+            check(id > 0L) { "临时阅读记录创建失败" }
+            keepCopy = true
+            return Prepared(id, true)
+        } finally {
+            if (!keepCopy) target.delete()
+        }
+    }
+
+    private suspend fun matchesExisting(context: Context, source: DocumentFile, target: File): Boolean =
+        try {
+            context.contentResolver.openInputStream(source.uri)?.use { original ->
+                target.inputStream().use { copy -> sameContents(original, copy) }
+            } ?: false
+        } catch (_: java.io.IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
         }
 
-        val book = Book(
-            title = displayName.removeSuffixIgnoreCase(".txt").removeSuffixIgnoreCase(".epub"),
-            filePath = target.absolutePath,
-            format = format,
-            groupId = null,
-            fileName = displayName,
-            fileSize = target.length(),
-            lastModified = target.lastModified().takeIf { it > 0L },
-            fileStatus = STATUS_PENDING
-        )
-        val id = dao.insert(book)
-        if (id <= 0L) {
-            target.delete()
-            error("临时阅读记录创建失败")
+    internal suspend fun sameContents(first: InputStream, second: InputStream): Boolean {
+        val left = ByteArray(32 * 1024)
+        val right = ByteArray(left.size)
+        while (true) {
+            coroutineContext.ensureActive()
+            val count = readBlock(first, left)
+            if (count != readBlock(second, right)) return false
+            if (count == 0) return true
+            for (i in 0 until count) if (left[i] != right[i]) return false
         }
-        return Prepared(id, true)
+    }
+
+    private fun readBlock(input: InputStream, buffer: ByteArray): Int {
+        var size = 0
+        while (size < buffer.size) {
+            val read = input.read(buffer, size, buffer.size - size)
+            if (read < 0) break
+            size += read
+        }
+        return size
     }
 
     suspend fun confirm(database: SimpleReaderDatabase, bookId: Long) {
@@ -85,15 +134,17 @@ object ExternalBookStore {
     }
 
     suspend fun discard(context: Context, database: SimpleReaderDatabase, bookId: Long) {
-        val book = database.bookDao().getBook(bookId)
-        database.withTransaction {
+        val book = database.withTransaction {
+            val pending = database.bookDao().getBook(bookId)
+                ?.takeIf { it.fileStatus == STATUS_PENDING } ?: return@withTransaction null
             database.bookmarkDao().deleteByBookId(bookId)
             database.readProgressDao().deleteByBookId(bookId)
             database.bookDao().deleteById(bookId)
-        }
+            pending
+        } ?: return
         StructuredBookCache.clearBook(context, bookId)
         PageCacheStore.clearBook(context, bookId)
-        book?.takeIf { it.fileStatus == STATUS_PENDING }?.let { deleteManagedFile(context, it.filePath) }
+        deleteManagedFile(context, book.filePath)
     }
 
     suspend fun cleanupStale(context: Context, database: SimpleReaderDatabase) {

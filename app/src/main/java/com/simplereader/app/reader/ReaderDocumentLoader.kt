@@ -116,10 +116,11 @@ object ReaderDocumentLoader {
         }
 
         val readableSource = source ?: error("TXT 原文件不存在，且没有可恢复缓存")
+        val large = sourceSize >= 4 * 1024 * 1024
         val result = context.contentResolver.openInputStream(readableSource.uri)?.use { input ->
-            TxtParser.readText(input, book.txtCharset)
+            if (large) TxtParser.readLargeText(input, book.txtCharset) else TxtParser.readText(input, book.txtCharset)
         } ?: error("无法读取 TXT 文件")
-        val text = result.text.replace("\r\n", "\n").replace('\r', '\n')
+        val text = if (large) result.text else result.text.replace("\r\n", "\n").replace('\r', '\n')
         val chapters = detectTxtChapters(text)
         PageCacheStore.saveNormalizedTxt(
             context = context,

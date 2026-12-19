@@ -65,6 +65,24 @@ class PageEngineTest {
     }
 
     @Test
+    fun progressiveBatchesKeepTheSameOffsetsAsTheCompleteBook() {
+        val text = ("第一章\n" + "正文内容用于验证分批分页。\n".repeat(14_000))
+        val batches = mutableListOf<ReaderPage>()
+        var firstBatchEnd = 0
+        val full = PageEngine.paginate(text, emptyList(), settings(), onPageBatch = { _, pages ->
+            if (batches.isEmpty()) firstBatchEnd = pages.last().endOffset
+            batches += pages
+        })
+
+        assertTrue(firstBatchEnd in 1 until text.length)
+        assertEquals(full.pages.size, batches.size)
+        assertEquals(full.pages.map { it.startOffset to it.endOffset }, batches.map { it.startOffset to it.endOffset })
+        assertEquals(text.length, full.pages.last().endOffset)
+        assertTrue(batches.all { it.totalPageCount == 0 })
+        assertTrue(full.pages.all { it.totalPageCount == full.pages.size })
+    }
+
+    @Test
     fun paginationHashChangesOnlyForLayoutSettings() {
         val base = settings()
         assertNotEquals(base.stableHash(), settings(textSize = 44f).stableHash())

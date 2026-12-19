@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.SequenceInputStream
 import java.nio.ByteBuffer
@@ -98,6 +99,44 @@ object TxtParser {
             charsetName = charset.name(),
             hadBom = hadBom,
             confidence = if (preferredCharsetName != null) "SAVED_WITH_LOCAL_FALLBACK" else "AUTO"
+        )
+    }
+
+    /** Read and normalize large TXT with bounded byte and decoder buffers. */
+    internal fun readLargeText(inputStream: InputStream, preferredCharsetName: String?): TxtReadResult {
+        val sample = inputStream.readUpTo(CHARSET_SAMPLE_BYTES)
+        val detected = CharsetDetector.detectCharset(sample)
+        val preferred = preferredCharsetName
+            ?.let { runCatching { Charset.forName(normalizeCharsetName(it)) }.getOrNull() }
+        val charset = detectBomCharset(sample) ?: if (preferred != null &&
+            decodedQuality(String(sample, preferred)) > decodedQuality(String(sample, detected))
+        ) preferred else detected
+        val text = StringBuilder()
+        val input = SequenceInputStream(ByteArrayInputStream(sample), inputStream)
+        InputStreamReader(input, charset).use { reader ->
+            val chars = CharArray(32 * 1024)
+            var first = true
+            var afterCr = false
+            while (true) {
+                val count = reader.read(chars)
+                if (count < 0) break
+                for (i in 0 until count) {
+                    val char = chars[i]
+                    if (first) {
+                        first = false
+                        if (char == '\uFEFF') continue
+                    }
+                    if (afterCr && char == '\n') {
+                        afterCr = false
+                        continue
+                    }
+                    afterCr = char == '\r'
+                    text.append(if (afterCr) '\n' else char)
+                }
+            }
+        }
+        return TxtReadResult(
+            text.toString(), charset.name(), hasUtf8Bom(sample) || hasUtf16Bom(sample), "STREAMED"
         )
     }
 

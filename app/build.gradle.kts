@@ -19,10 +19,10 @@ android {
     namespace = "com.simplereader.app"
     compileSdk = 35
 
-    val generatedVersionCode = (System.getenv("SIMPLE_READER_VERSION_CODE") ?: "2098000799")
+    val generatedVersionCode = (System.getenv("SIMPLE_READER_VERSION_CODE") ?: "2098000800")
         .toIntOrNull()
-        ?: 2098000799
-    val generatedVersionName = System.getenv("SIMPLE_READER_VERSION_NAME") ?: "799"
+        ?: 2098000800
+    val generatedVersionName = System.getenv("SIMPLE_READER_VERSION_NAME") ?: "800"
 
     defaultConfig {
         applicationId = "com.simplereader.app"

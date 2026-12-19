@@ -116,9 +116,18 @@ data class ReaderBook(
         return pages[answer.coerceIn(0, pages.lastIndex)]
     }
 
+    fun loadedFirstPageOfChapter(chapterIndex: Int): Int? {
+        var low = 0
+        var high = pages.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (pages[mid].chapterIndex < chapterIndex) low = mid + 1 else high = mid
+        }
+        return low.takeIf { pages.getOrNull(it)?.chapterIndex == chapterIndex }
+    }
+
     fun firstPageOfChapter(chapterIndex: Int): Int =
-        pages.firstOrNull { it.chapterIndex == chapterIndex }?.globalPageIndex
-            ?: pages.lastIndex.coerceAtLeast(0)
+        loadedFirstPageOfChapter(chapterIndex) ?: pages.lastIndex.coerceAtLeast(0)
 
     fun chapterForOffset(offset: Int): Int {
         if (chapters.isEmpty()) return 0
@@ -203,11 +212,15 @@ object PageEngine {
         settings: ReaderLayoutSettings,
         typeface: Typeface = Typeface.DEFAULT,
         shouldCancel: (() -> Boolean)? = null,
-        imageSpanProvider: ImageSpanProvider? = null
+        imageSpanProvider: ImageSpanProvider? = null,
+        onPageBatch: ((List<BookChapter>, List<ReaderPage>) -> Unit)? = null
     ): ReaderBook {
         throwIfPaginationCancelled(shouldCancel)
         val chapters = normalizeChapters(text, sourceChapters)
-        val draftPages = mutableListOf<DraftPage>()
+        val settingsHash = settings.stableHash()
+        val draftPages = ArrayList<ReaderPage>()
+        val counts = IntArray(chapters.size)
+        val batch = ArrayList<ReaderPage>()
         chapters.forEachIndexed { chapterIndex, chapter ->
             throwIfPaginationCancelled(shouldCancel)
             val chapterPages = paginateChapter(
@@ -218,35 +231,42 @@ object PageEngine {
                 imageSpanProvider = imageSpanProvider,
                 shouldCancel = shouldCancel
             )
-            val chapterPageCount = chapterPages.size.coerceAtLeast(1)
             chapterPages.forEachIndexed { pageInChapter, range ->
-                draftPages += DraftPage(
+                val page = ReaderPage(
+                    globalPageIndex = draftPages.size,
+                    totalPageCount = 0,
                     chapterIndex = chapterIndex,
                     pageIndexInChapter = pageInChapter,
-                    chapterPageCount = chapterPageCount,
+                    chapterPageCount = 0,
                     startOffset = range.first.coerceIn(chapter.startOffset, chapter.endOffset),
                     endOffset = range.second.coerceIn(chapter.startOffset, chapter.endOffset)
                 )
+                draftPages += page
+                counts[chapterIndex]++
+                if (onPageBatch != null) {
+                    batch += page
+                    val batchSize = if (draftPages.size <= 8) 8 else 128
+                    if (batch.size >= batchSize) {
+                        onPageBatch(chapters, batch.toList())
+                        batch.clear()
+                    }
+                }
             }
         }
+        if (batch.isNotEmpty()) onPageBatch?.invoke(chapters, batch.toList())
 
         val total = draftPages.size.coerceAtLeast(1)
         val pages = if (draftPages.isEmpty()) {
             listOf(ReaderPage(0, 1, 0, 0, 1, 0, text.length))
         } else {
-            draftPages.mapIndexed { index, page ->
-                ReaderPage(
-                    globalPageIndex = index,
+            draftPages.map { page ->
+                page.copy(
                     totalPageCount = total,
-                    chapterIndex = page.chapterIndex,
-                    pageIndexInChapter = page.pageIndexInChapter,
-                    chapterPageCount = page.chapterPageCount,
-                    startOffset = page.startOffset,
-                    endOffset = page.endOffset
+                    chapterPageCount = counts[page.chapterIndex]
                 )
             }
         }
-        return ReaderBook(text, chapters, pages, settings.stableHash())
+        return ReaderBook(text, chapters, pages, settingsHash)
     }
 
     /**
@@ -261,11 +281,11 @@ object PageEngine {
         typeface: Typeface,
         imageSpanProvider: ImageSpanProvider?,
         shouldCancel: (() -> Boolean)?
-    ): List<Pair<Int, Int>> {
+    ): Sequence<Pair<Int, Int>> = sequence {
         if (chapter.endOffset <= chapter.startOffset) {
-            return listOf(chapter.startOffset to chapter.startOffset)
+            yield(chapter.startOffset to chapter.startOffset)
+            return@sequence
         }
-        val output = mutableListOf<Pair<Int, Int>>()
         var cursor = chapter.startOffset
         while (cursor < chapter.endOffset) {
             throwIfPaginationCancelled(shouldCancel)
@@ -315,23 +335,22 @@ object PageEngine {
             val hasMoreChapterText = windowEnd < chapter.endOffset
             if (hasMoreChapterText && localPages.size > 1) {
                 localPages.dropLast(1).forEach { range ->
-                    output += (cursor + range.first) to (cursor + range.second)
+                    yield((cursor + range.first) to (cursor + range.second))
                 }
                 val nextCursor = cursor + localPages.last().first
                 if (nextCursor <= cursor) {
-                    output += cursor to windowEnd
+                    yield(cursor to windowEnd)
                     cursor = windowEnd
                 } else {
                     cursor = nextCursor
                 }
             } else {
                 localPages.forEach { range ->
-                    output += (cursor + range.first) to (cursor + range.second)
+                    yield((cursor + range.first) to (cursor + range.second))
                 }
                 cursor = windowEnd
             }
         }
-        return output.ifEmpty { listOf(chapter.startOffset to chapter.endOffset) }
     }
 
     private fun throwIfPaginationCancelled(shouldCancel: (() -> Boolean)?) {
@@ -489,14 +508,6 @@ object PageEngine {
     private const val FIRST_PAGE_PREVIEW_CHARS = 16_384
     private const val MAX_LAYOUT_WINDOW_CHARS = 160_000
     private const val MIN_LAYOUT_WINDOW_CHARS = 80_000
-
-    private data class DraftPage(
-        val chapterIndex: Int,
-        val pageIndexInChapter: Int,
-        val chapterPageCount: Int,
-        val startOffset: Int,
-        val endOffset: Int
-    )
 
     private val IMAGE_MARKER = Regex(
         Regex.escape(EpubParser.IMAGE_MARKER_PREFIX) + "([^\\]]+)" + Regex.escape(EpubParser.IMAGE_MARKER_SUFFIX)

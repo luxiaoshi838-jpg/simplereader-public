@@ -500,7 +500,14 @@ object PageCacheStore {
     private fun atomicWrite(target: File, text: String) {
         target.parentFile?.mkdirs()
         val temporary = target.parentFile.resolve(".${target.name}.${System.nanoTime()}.tmp")
-        temporary.writeText(text, Charsets.UTF_8)
+        temporary.bufferedWriter(Charsets.UTF_8).use { writer ->
+            var offset = 0
+            while (offset < text.length) {
+                val length = minOf(32 * 1024, text.length - offset)
+                writer.write(text, offset, length)
+                offset += length
+            }
+        }
         if (!temporary.renameTo(target)) {
             temporary.copyTo(target, overwrite = true)
             temporary.delete()

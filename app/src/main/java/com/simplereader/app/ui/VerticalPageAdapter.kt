@@ -16,6 +16,7 @@ class VerticalPageHolder(val textView: TextView) : RecyclerView.ViewHolder(textV
 
 class VerticalPageAdapter(private val activity: ReaderActivity) : RecyclerView.Adapter<VerticalPageHolder>() {
     private var pages: List<ReaderPage> = emptyList()
+    private var hasMorePages = false
     private val rendered = LruCache<Int, CharSequence>(32)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VerticalPageHolder {
@@ -42,11 +43,12 @@ class VerticalPageAdapter(private val activity: ReaderActivity) : RecyclerView.A
         view.setTextColor(activity.verticalTextColor())
         val fontHeight = view.paint.getFontMetricsInt(null)
         val finalGap = (view.lineHeight - fontHeight).coerceAtLeast(0)
+        val isFinalPage = !hasMorePages && position == pages.lastIndex
         view.setPadding(
             activity.verticalPaddingLeft(),
             0,
             activity.verticalPaddingRight(),
-            if (position == pages.lastIndex) 0 else finalGap
+            if (isFinalPage) 0 else finalGap
         )
         var text = rendered.get(position)
         if (text == null) {
@@ -55,7 +57,7 @@ class VerticalPageAdapter(private val activity: ReaderActivity) : RecyclerView.A
         }
         // V634 terminal-newline normalization: neighboring items must not manufacture a blank line.
         text = activity.verticalDecorateSelectionText(pages[position].startOffset, text)
-        if (position != pages.lastIndex && text.isNotEmpty() && text.last() == '\n') {
+        if (!isFinalPage && text.isNotEmpty() && text.last() == '\n') {
             text = text.subSequence(0, text.length - 1)
         }
         view.setText(text, TextView.BufferType.SPANNABLE)
@@ -64,10 +66,19 @@ class VerticalPageAdapter(private val activity: ReaderActivity) : RecyclerView.A
 
     override fun getItemCount(): Int = pages.size
 
-    fun setPages(value: List<ReaderPage>) {
+    fun setPages(value: List<ReaderPage>, hasMore: Boolean = false) {
         pages = value
+        hasMorePages = hasMore
         rendered.evictAll()
         notifyDataSetChanged()
+    }
+
+    fun pagesAppended(from: Int, count: Int) = notifyItemRangeInserted(from, count)
+
+    fun finishPages(value: List<ReaderPage>) {
+        pages = value
+        hasMorePages = false
+        if (pages.isNotEmpty()) notifyItemChanged(pages.lastIndex)
     }
 
     fun refresh() {

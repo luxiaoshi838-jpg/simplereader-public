@@ -51,6 +51,7 @@ import com.simplereader.app.parser.TxtParser
 import com.simplereader.app.reader.ReaderDocument
 import com.simplereader.app.reader.ReaderDocumentLoader
 import com.simplereader.app.reader.ReaderImageRepository
+import com.simplereader.app.reader.page.BookChapter
 import com.simplereader.app.reader.page.PageCacheStore
 import com.simplereader.app.reader.page.PageEngine
 import com.simplereader.app.reader.page.ReaderBook
@@ -63,6 +64,10 @@ import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -85,6 +90,7 @@ class ReaderActivity : AppCompatActivity() {
     private lateinit var autoReadStopView: TextView
     private lateinit var selectionActions: ReaderSelectionActions
 
+    private var bookLoadJob: Job? = null
     private var paginationJob: Job? = null
     private var continuousRenderJob: Job? = null
     private var bookId: Long = 0L
@@ -158,7 +164,12 @@ class ReaderActivity : AppCompatActivity() {
     private var readerGeneration: Long = 0L
     private var shelfCacheClaimBookId: Long = 0L
     private var zeroProgressOpeningPreviewVisible = false
+    private var openingPages: ArrayList<ReaderPage>? = null
+    private var awaitingOpeningOffset: Int? = null
+    private var autoReadAfterOpen = false
+    private var catalogRefresh: (() -> Unit)? = null
     private var externalShelfDecisionPending = false
+    private var externalDecisionInProgress = false
     private var externalDiscardInProgress = false
     private var externalDecisionDialogShowing = false
 
@@ -270,6 +281,7 @@ class ReaderActivity : AppCompatActivity() {
     override fun onDestroy() {
         val memoryDetails = memoryDiagnosticDetails()
         val cleanFinish = isFinishing && !isChangingConfigurations
+        bookLoadJob?.cancel()
         paginationJob?.cancel()
         continuousRenderJob?.cancel()
         fontChangeRunnable?.let(mainHandler::removeCallbacks)
@@ -346,6 +358,10 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        if (externalShelfDecisionPending) {
+            menu.add(Menu.NONE, MENU_KEEP_EXTERNAL_BOOK, Menu.NONE, "加入书架")
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+        }
         menu.add(Menu.NONE, MENU_SEARCH, Menu.NONE, "搜索")
             .setIcon(android.R.drawable.ic_menu_search)
             .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
@@ -371,6 +387,7 @@ class ReaderActivity : AppCompatActivity() {
         readerTextSizeSp * resources.displayMetrics.scaledDensity / 3f
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
+        MENU_KEEP_EXTERNAL_BOOK -> { finishExternalBook(keep = true, closeReader = false); true }
         MENU_SEARCH -> { showContentSearch(); true }
         MENU_ADD_BOOKMARK -> { addBookmark(); true }
         else -> super.onOptionsItemSelected(item)
@@ -397,10 +414,19 @@ class ReaderActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun finishExternalBook(keep: Boolean) {
+    private fun finishExternalBook(keep: Boolean, closeReader: Boolean = true) {
         externalDecisionDialogShowing = false
+        if (!externalShelfDecisionPending || externalDecisionInProgress) return
+        externalDecisionInProgress = true
         if (!keep) externalDiscardInProgress = true
         lifecycleScope.launch {
+            if (!keep) {
+                bookLoadJob?.cancelAndJoin()
+                paginationJob?.cancelAndJoin()
+                progressCheckpointRunnable?.let(mainHandler::removeCallbacks)
+                progressCheckpointRunnable = null
+                releaseShelfCacheReaderClaim(markCompleted = false)
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     if (keep) {
@@ -410,14 +436,16 @@ class ReaderActivity : AppCompatActivity() {
                     }
                 }
             }
+            externalDecisionInProgress = false
             result.onSuccess {
                 externalShelfDecisionPending = false
+                invalidateOptionsMenu()
                 Toast.makeText(
                     this@ReaderActivity,
                     if (keep) "已加入书架" else "未加入书架",
                     Toast.LENGTH_SHORT
                 ).show()
-                finish()
+                if (closeReader) finish()
             }.onFailure { error ->
                 if (!keep) externalDiscardInProgress = false
                 Toast.makeText(
@@ -622,11 +650,13 @@ class ReaderActivity : AppCompatActivity() {
     private fun loadBook() {
         if (bookId <= 0L) return showFatal("书籍记录不存在")
         CrashLogStore.recordEvent(this, "loadBook:start book=$bookId")
-        lifecycleScope.launch {
+        bookLoadJob = lifecycleScope.launch {
             try {
                 val selected = withContext(Dispatchers.IO) { database.bookDao().getBook(bookId) }
                     ?: error("书籍记录不存在")
                 book = selected
+                externalShelfDecisionPending = selected.fileStatus == ExternalBookStore.STATUS_PENDING
+                invalidateOptionsMenu()
                 title = ""
                 supportActionBar?.title = ""
                 if (selected.format.equals("CHM", ignoreCase = true)) {
@@ -640,7 +670,7 @@ class ReaderActivity : AppCompatActivity() {
                     withContext(Dispatchers.IO) { database.bookDao().updateTxtCharset(selected.id, loaded.charsetName) }
                 }
                 val previewOffset = showCachedBookImmediately()
-                    ?: showZeroProgressFirstPageImmediately()
+                    ?: if (shouldOpenProgressively()) null else showZeroProgressFirstPageImmediately()
                 paginateAndDisplay(previewOffset, null, backgroundOpen = previewOffset != null)
                 if (loaded.fromCacheOnly) {
                     Toast.makeText(this@ReaderActivity, "原文件不可访问，正在使用本地可读缓存", Toast.LENGTH_LONG).show()
@@ -793,6 +823,63 @@ class ReaderActivity : AppCompatActivity() {
         return offsets.all { it <= 0 } && (progress.epubProgressFraction ?: 0f) <= 0f
     }
 
+    private fun shouldOpenProgressively(): Boolean =
+        book?.format.equals("TXT", ignoreCase = true) &&
+            (document?.text?.length ?: 0) >= PROGRESSIVE_TXT_CHARS
+
+    private suspend fun paginateOpeningBook(
+        loaded: ReaderDocument,
+        settings: ReaderLayoutSettings,
+        restoreOffset: Int,
+        shouldCancel: () -> Boolean
+    ): ReaderBook = coroutineScope {
+        val batches = Channel<Pair<List<BookChapter>, List<ReaderPage>>>(Channel.UNLIMITED)
+        val producer = async(Dispatchers.Default) {
+            try {
+                PageEngine.paginate(
+                    text = loaded.text,
+                    sourceChapters = loaded.chapters,
+                    settings = settings,
+                    shouldCancel = shouldCancel,
+                    onPageBatch = { chapters, pages -> batches.trySend(chapters to pages).getOrThrow() }
+                )
+            } finally {
+                batches.close()
+            }
+        }
+        val available = ArrayList<ReaderPage>()
+        for ((chapters, pages) in batches) {
+            val from = available.size
+            available.addAll(pages)
+            if (openingPages == null) {
+                val targetOffset = awaitingOpeningOffset ?: restoreOffset
+                if (targetOffset >= available.last().endOffset) continue
+                openingPages = available
+                readerBook = ReaderBook(loaded.text, chapters, available, settings.stableHash())
+                currentPageIndex = readerBook!!.pageForOffset(targetOffset).globalPageIndex
+                lastStableSourceOffset = targetOffset
+                awaitingOpeningOffset = null
+                showActiveReader()
+                startQueuedAutoRead()
+            } else if (pageTurnMode == TURN_MODE_VERTICAL) {
+                verticalAdapter?.pagesAppended(from, pages.size)
+            } else if (currentPageIndex == from - 1) {
+                pagedReaderView.updateAdjacent(
+                    available.getOrNull(currentPageIndex - 1)?.let(::snapshotFor),
+                    snapshotFor(available[from])
+                )
+            }
+            val target = awaitingOpeningOffset
+            val paged = readerBook
+            if (target != null && paged != null && target < available.last().endOffset) {
+                awaitingOpeningOffset = null
+                jumpToPage(paged.pageForOffset(target).globalPageIndex, false)
+            }
+            updateProgressUi()
+        }
+        producer.await()
+    }
+
     // Historical two-argument entry point stays intact for font-change and other callers.
     private fun paginateAndDisplay(preserveOffset: Int?, fontRequestId: Long? = null) {
         paginateAndDisplay(preserveOffset, fontRequestId, backgroundOpen = false)
@@ -830,18 +917,26 @@ class ReaderActivity : AppCompatActivity() {
                 val cached = withContext(Dispatchers.IO) {
                     PageCacheStore.loadPages(this@ReaderActivity, identity, loaded.text)
                 }
-                val paged = cached ?: withContext(Dispatchers.Default) {
+                val progressive = cached == null && readerBook == null &&
+                    fontRequestId == null && shouldOpenProgressively()
+                val shouldCancel = {
+                    runningJob?.isActive != true ||
+                        paginationEpoch != epoch ||
+                        !ReaderRuntimeState.isOwner(generation)
+                }
+                val paged = if (progressive) {
+                    val progress = withContext(Dispatchers.IO) { database.readProgressDao().getProgress(bookId) }
+                    val offset = CrashLogStore.recoveryOffset(this@ReaderActivity, bookId)
+                        ?: progress?.startOffset ?: progress?.txtCharOffset ?: progress?.position?.toIntOrNull() ?: 0
+                    paginateOpeningBook(loaded, settings, offset.coerceIn(0, loaded.text.length), shouldCancel)
+                } else cached ?: withContext(Dispatchers.Default) {
                     PageEngine.paginate(
                         text = loaded.text,
                         sourceChapters = loaded.chapters,
                         settings = settings,
                         typeface = Typeface.DEFAULT,
                         imageSpanProvider = { href, width, height -> imageRepository?.span(href, width, height) },
-                        shouldCancel = {
-                            runningJob?.isActive != true ||
-                                paginationEpoch != epoch ||
-                                !ReaderRuntimeState.isOwner(generation)
-                        }
+                        shouldCancel = shouldCancel
                     )
                 }
 
@@ -859,14 +954,17 @@ class ReaderActivity : AppCompatActivity() {
                 // Resolve against the latest visible source position immediately before the atomic
                 // ReaderBook swap, never the page that was visible when the font button was tapped.
                 val liveFontOffset = if (fontRequestId != null) currentVisibleSourceOffset() else null
-                val liveOpenOffset = if (backgroundOpen) {
+                val showingOpeningPages = openingPages != null
+                val liveOpenOffset = if (backgroundOpen || showingOpeningPages) {
                     lastStableSourceOffset?.coerceIn(0, loaded.text.length) ?: currentVisibleSourceOffset()
                 } else null
                 val progress = withContext(Dispatchers.IO) { database.readProgressDao().getProgress(bookId) }
-                val stableOffset = preserveOffset
+                val queuedOffset = awaitingOpeningOffset
+                awaitingOpeningOffset = null
+                val stableOffset = queuedOffset ?: preserveOffset
                     ?.takeIf { fontRequestId == null && !backgroundOpen }
                     ?: liveFontOffset
-                    ?: liveOpenOffset
+                    ?: (if (showingOpeningPages) stableProgressSourceOffset() else liveOpenOffset)
                     ?: preserveOffset
                     ?: lastStableSourceOffset
                     ?: CrashLogStore.recoveryOffset(this@ReaderActivity, bookId)
@@ -897,6 +995,17 @@ class ReaderActivity : AppCompatActivity() {
                     memoryDiagnosticDetails() + " cached=${cached != null}"
                 )
                 val shelfHandoffOwned = shelfCacheClaimBookId == selectedBook.id
+                openingPages = null
+                paginationInProgress = false
+                if (showingOpeningPages && queuedOffset == null) {
+                    if (pageTurnMode == TURN_MODE_VERTICAL) verticalAdapter?.finishPages(paged.pages)
+                    updateProgressUi()
+                } else {
+                    showActiveReader()
+                }
+                catalogRefresh?.invoke()
+                pendingTurnMode?.let { queued -> pendingTurnMode = null; setTurnMode(queued) }
+                startQueuedAutoRead()
                 if (shelfHandoffOwned) {
                     withContext(Dispatchers.IO) {
                         if (cached == null) {
@@ -917,9 +1026,6 @@ class ReaderActivity : AppCompatActivity() {
                         "shelf_handoff:foreground_complete book=${selectedBook.id} added=$addedToShelfCompleted"
                     )
                 }
-                paginationInProgress = false
-                showActiveReader()
-                pendingTurnMode?.let { queued -> pendingTurnMode = null; setTurnMode(queued) }
                 if (!shelfHandoffOwned) {
                     lifecycleScope.launch(Dispatchers.IO) {
                         runCatching {
@@ -946,7 +1052,12 @@ class ReaderActivity : AppCompatActivity() {
                 val stale = epoch != paginationEpoch || generation != readerGeneration || expectedBookId != bookId ||
                     !ownsReaderSession() || (fontRequestId != null && fontRequestId != fontChangeRequestId)
                 if (stale || isFinishing || isDestroyed) return@launch
-                if (backgroundOpen && (readerBook != null || zeroProgressOpeningPreviewVisible)) {
+                if (openingPages != null) {
+                    progressLabel.text = "分页未完成"
+                    Toast.makeText(this@ReaderActivity, "分页未完成，可继续阅读当前已加载的页面", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                if (backgroundOpen && readerBook != null) {
                     CrashLogStore.recordEvent(
                         this@ReaderActivity,
                         "open_cache_refresh:failed_keep_preview book=$bookId epoch=$epoch type=${error.javaClass.name} message=${error.message.orEmpty()}"
@@ -1114,7 +1225,11 @@ class ReaderActivity : AppCompatActivity() {
         readerTopHaze.visibility = View.GONE
         readerBottomHaze.visibility = View.GONE
         verticalProgrammaticScroll = true
-        verticalAdapter?.setPages(paged.pages)
+        if (openingPages == null) {
+            verticalAdapter?.setPages(paged.pages)
+        } else {
+            verticalAdapter?.setPages(paged.pages, hasMore = true)
+        }
         val offset = targetOffset
             ?: lastStableSourceOffset?.takeIf { it in 0..paged.text.length }
             ?: CrashLogStore.recoveryOffset(this, bookId)
@@ -1654,7 +1769,11 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     private fun showCatalogBookmarkPanelV600(showBookmarksFirst: Boolean = false) {
-        val paged = readerBook ?: return
+        val chapters = readerBook?.chapters ?: document?.chapters
+        if (chapters == null) {
+            Toast.makeText(this, "正在读取书籍目录", Toast.LENGTH_SHORT).show()
+            return
+        }
         lifecycleScope.launch {
             var bookmarks = withContext(Dispatchers.IO) { database.bookmarkDao().getBookmarks(bookId).first() }
             var showingCatalog = !showBookmarksFirst
@@ -1697,25 +1816,34 @@ class ReaderActivity : AppCompatActivity() {
                     if (showingCatalog) "目录　${book?.title.orEmpty()}" else "书签"
                 )
                 if (showingCatalog) {
-                    val visible = paged.chapters.mapIndexedNotNull { index, chapter ->
-                        chapter.takeIf { it.catalogVisible }?.let { index to it }
-                    }
-                    val currentChapter = paged.pages.getOrNull(currentPageIndex)?.chapterIndex ?: 0
-                    val highlighted = visible.indexOfFirst { it.first == currentChapter }
-                    val rows = visible.map { (chapterIndex, chapter) ->
-                        val page = paged.firstPageOfChapter(chapterIndex)
-                        ReaderCatalogRow(chapter.title, "第 ${page + 1}/${paged.pages.size} 页")
+                    val paged = readerBook
+                    val visible = (paged?.chapters ?: chapters).filter { it.catalogVisible }
+                    val currentChapter = paged?.pages?.getOrNull(currentPageIndex)
+                        ?.let { paged.chapters[it.chapterIndex] }
+                    val highlighted = visible.indexOfFirst { it.startOffset == currentChapter?.startOffset }
+                    val rows = visible.map { chapter ->
+                        val page = paged?.pages?.lastOrNull()?.takeIf { chapter.startOffset < it.endOffset }
+                            ?.let { paged.pageForOffset(chapter.startOffset).globalPageIndex + 1 }
+                        val total = paged?.takeIf { openingPages == null }?.pages?.size
+                        ReaderCatalogRow(chapter.title, if (page == null) "页码计算中" else "第 $page/${total ?: "…"} 页")
                     }.ifEmpty { listOf(ReaderCatalogRow("暂无目录")) }
                     listView.adapter = ReaderCatalogAdapter(this@ReaderActivity, rows, highlighted)
                     if (highlighted >= 0) listView.post { listView.setSelection(highlighted) }
                     listView.setOnItemClickListener { _, _, which, _ ->
-                        visible.getOrNull(which)?.let { (chapterIndex, _) ->
+                        visible.getOrNull(which)?.let { chapter ->
                             dialog?.dismiss()
-                            jumpToPage(paged.firstPageOfChapter(chapterIndex), false)
+                            jumpToOpeningOffset(chapter.startOffset)
                         }
                     }
                     listView.setOnItemLongClickListener(null)
                 } else {
+                    val paged = readerBook
+                    if (paged == null || openingPages != null) {
+                        listView.adapter = adapter(listOf("书签页码计算中"), maxLines = 3)
+                        listView.setOnItemClickListener(null)
+                        listView.setOnItemLongClickListener(null)
+                        return
+                    }
                     val labels = bookmarks.map { bookmark ->
                         val page = resolveBookmarkPage(bookmark, paged)
                         "${bookmark.content.ifBlank { "书签" }}\n第 ${page + 1}/${paged.pages.size} 页"
@@ -1747,6 +1875,8 @@ class ReaderActivity : AppCompatActivity() {
                 .setView(container)
                 .create()
             dialog.setCanceledOnTouchOutside(true)
+            catalogRefresh = { render() }
+            dialog.setOnDismissListener { catalogRefresh = null }
             dialog.show()
             dialog.window?.let { window ->
                 window.setBackgroundDrawable(ColorDrawable(Color.rgb(250, 246, 232)))
@@ -1754,6 +1884,21 @@ class ReaderActivity : AppCompatActivity() {
                 window.setLayout((resources.displayMetrics.widthPixels * 0.72f).toInt(), WindowManager.LayoutParams.MATCH_PARENT)
             }
         }
+    }
+
+    private fun jumpToOpeningOffset(offset: Int) {
+        val paged = readerBook
+        if (paged == null || (openingPages != null && offset >= paged.pages.last().endOffset)) {
+            if (paginationJob?.isActive != true) {
+                Toast.makeText(this, "这一章的页码尚未生成", Toast.LENGTH_SHORT).show()
+                return
+            }
+            awaitingOpeningOffset = offset
+            Toast.makeText(this, "正在计算这一章的页码，完成后自动跳转", Toast.LENGTH_SHORT).show()
+            return
+        }
+        awaitingOpeningOffset = null
+        jumpToPage(paged.pageForOffset(offset).globalPageIndex, false)
     }
 
     private fun buttonLikeText(label: String): TextView = TextView(this).apply {
@@ -1868,12 +2013,17 @@ class ReaderActivity : AppCompatActivity() {
                     )
                 )
             }
-            Toast.makeText(this@ReaderActivity, "书签已添加 ${page.globalPageIndex + 1}/${page.totalPageCount}", Toast.LENGTH_SHORT).show()
+            val total = page.totalPageCount.takeIf { it > 0 }?.toString() ?: "…"
+            Toast.makeText(this@ReaderActivity, "书签已添加 ${page.globalPageIndex + 1}/$total", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun showContentSearch() {
-        val paged = readerBook ?: return
+        val paged = readerBook
+        if (paged == null || openingPages != null) {
+            Toast.makeText(this, "全书页码计算完成后可搜索正文", Toast.LENGTH_SHORT).show()
+            return
+        }
         ReaderSearchSheet.show(
             this,
             searchKeyword,
@@ -1991,7 +2141,9 @@ class ReaderActivity : AppCompatActivity() {
             txtTotalLength = paged.text.length,
             epubSpineIndex = page.chapterIndex,
             epubChapterOffset = page.startOffset - paged.chapters[page.chapterIndex].startOffset,
-            epubProgressFraction = if (paged.pages.size <= 1) 0f else page.globalPageIndex.toFloat() / (paged.pages.size - 1),
+            epubProgressFraction = if (openingPages != null) {
+                page.startOffset.toFloat() / paged.text.length.coerceAtLeast(1)
+            } else if (paged.pages.size <= 1) 0f else page.globalPageIndex.toFloat() / (paged.pages.size - 1),
             globalPageIndex = page.globalPageIndex,
             chapterIndex = page.chapterIndex,
             pageIndexInChapter = page.pageIndexInChapter,
@@ -2038,6 +2190,10 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     private fun changeTextSize(delta: Float) {
+        if (openingPages != null) {
+            Toast.makeText(this, "全书页码计算中，请稍后调整字号", Toast.LENGTH_SHORT).show()
+            return
+        }
         stopAutoReading(false)
         val paged = readerBook ?: return
         val currentOffset = currentVisibleSourceOffset()
@@ -2125,7 +2281,7 @@ class ReaderActivity : AppCompatActivity() {
     private fun setTurnMode(mode: String) {
         stopAutoReading(false)
         if (pageTurnMode == mode || modeSwitchInProgress) return
-        if (paginationInProgress) {
+        if (paginationInProgress && openingPages == null) {
             pendingTurnMode = mode
             Toast.makeText(this, "字体分页完成后自动切换翻页模式", Toast.LENGTH_SHORT).show()
             return
@@ -2262,6 +2418,8 @@ class ReaderActivity : AppCompatActivity() {
         if (pages.isEmpty()) return
         currentPageIndex = currentPageIndex.coerceIn(0, pages.lastIndex)
         progressLabel.text = "${currentPageIndex + 1}/${pages.size}"
+        progressSeekBar.isEnabled = openingPages == null
+        if (openingPages != null) progressLabel.text = "${currentPageIndex + 1}/…"
         progressSeekBar.progress = if (pages.size <= 1) 0 else ((currentPageIndex.toFloat() / (pages.size - 1)) * 1000).toInt()
         updateCurrentChapterTitle()
     }
@@ -2428,6 +2586,7 @@ class ReaderActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && autoReadAfterOpen) readerRoot.post { startQueuedAutoRead() }
         CrashLogStore.recordEvent(this, "reader_focus hasFocus=$hasFocus book=$bookId page=$currentPageIndex stable=$lastStableSourceOffset suspended=$verticalWindowSuspended programmatic=$verticalProgrammaticScroll")
         val rv = verticalRecyclerView
         if (!hasFocus) {
@@ -2539,7 +2698,11 @@ class ReaderActivity : AppCompatActivity() {
     }
 
     private fun startAutoReading() {
-        if (readerBook?.pages.isNullOrEmpty()) return
+        if (readerBook?.pages.isNullOrEmpty()) {
+            autoReadAfterOpen = true
+            Toast.makeText(this, "页面加载后自动开始阅读", Toast.LENGTH_SHORT).show()
+            return
+        }
         stopAutoReading(false)
         autoReading = true
         autoReadAwaitingPageCommit = false
@@ -2548,20 +2711,25 @@ class ReaderActivity : AppCompatActivity() {
         if (pageTurnMode == TURN_MODE_VERTICAL) startAutomaticVerticalScroll() else scheduleAutomaticPageTurn()
     }
 
+    private fun startQueuedAutoRead() {
+        if (autoReadAfterOpen && readerBook != null && hasWindowFocus() && !isFinishing) startAutoReading()
+    }
+
     private fun scheduleAutomaticPageTurn() {
         if (!autoReading || pageTurnMode == TURN_MODE_VERTICAL || autoReadAwaitingPageCommit) return
         val page = readerBook?.pages?.getOrNull(currentPageIndex) ?: return stopAutoReading(false)
         val text = readerBook?.text.orEmpty()
         val chars = text.substring(page.startOffset.coerceAtLeast(0), page.endOffset.coerceAtMost(text.length))
             .count { !it.isWhitespace() }.coerceAtLeast(1)
-        val delay = ((chars.toDouble() / autoReadSpeedCpm.toDouble()) * 60_000.0)
+        val delay = if (openingPages != null && currentPageIndex == readerBook?.pages?.lastIndex) 250L else
+            ((chars.toDouble() / autoReadSpeedCpm.toDouble()) * 60_000.0)
             .toLong().coerceAtLeast(AUTO_READ_MIN_PAGE_DELAY_MS)
         autoReadPageRunnable?.let(mainHandler::removeCallbacks)
         autoReadPageRunnable = Runnable {
             if (!autoReading) return@Runnable
             val pages = readerBook?.pages.orEmpty()
             if (currentPageIndex >= pages.lastIndex) {
-                stopAutoReading(true)
+                if (openingPages != null && paginationInProgress) scheduleAutomaticPageTurn() else stopAutoReading(true)
             } else {
                 autoReadAwaitingPageCommit = true
                 if (!pagedReaderView.turn(1)) {
@@ -2602,6 +2770,7 @@ class ReaderActivity : AppCompatActivity() {
     private fun verticalAutoScrollBy(pixels: Int): Boolean {
         val rv = verticalRecyclerView ?: return false
         if (!rv.canScrollVertically(1)) {
+            if (openingPages != null && paginationInProgress) return true
             stopAutoReading(true)
             return false
         }
@@ -2612,6 +2781,7 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun stopAutoReading(showToast: Boolean) {
         val wasActive = autoReading
+        autoReadAfterOpen = false
         autoReading = false
         autoReadPageRunnable?.let(mainHandler::removeCallbacks)
         autoReadPageRunnable = null
@@ -2664,6 +2834,8 @@ class ReaderActivity : AppCompatActivity() {
         private const val TURN_MODE_FADE = "fade"
         private const val MENU_ADD_BOOKMARK = 2
         private const val MENU_SEARCH = 5
+        private const val MENU_KEEP_EXTERNAL_BOOK = 6
+        private const val PROGRESSIVE_TXT_CHARS = 2_000_000
         private const val CONTINUOUS_PAGES_BEFORE = 18
         private const val CONTINUOUS_PAGES_AFTER = 18
         private const val CONTINUOUS_SHIFT_DELAY_MS = 200L
