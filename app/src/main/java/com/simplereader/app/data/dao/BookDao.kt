@@ -90,6 +90,9 @@ interface BookDao {
     @Query("UPDATE books SET groupId = NULL WHERE groupId = :groupId")
     suspend fun clearGroup(groupId: Long): Int
 
+    @Query("UPDATE books SET groupId = :groupId WHERE id IN (:bookIds) AND groupId IS NULL AND fileStatus != 'EXTERNAL_PENDING'")
+    suspend fun moveUngroupedBooksToGroup(bookIds: List<Long>, groupId: Long): Int
+
     @Query("SELECT * FROM books WHERE filePath = :filePath LIMIT 1")
     suspend fun getByFilePath(filePath: String): Book?
 

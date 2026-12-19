@@ -61,6 +61,7 @@ import com.simplereader.app.data.model.TargetGroupMode
 import com.simplereader.app.data.repository.BookGroupRepository
 import com.simplereader.app.data.repository.BookRepository
 import com.simplereader.app.data.repository.FolderGrouping
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -1653,8 +1654,12 @@ class MainActivity : AppCompatActivity() {
         val selectedBooks = books.filter { it.id in selectedShelfBookIds }
         if (selectedBooks.isEmpty()) return
         val single = selectedBooks.singleOrNull()
+        val canCreateGroup = !showingHistory && selectedGroupId == null &&
+            selectedBooks.size > 1 && selectedBooks.all { it.groupId == null }
         val actions = if (single != null) {
             listOf("重命名", "移动到其他分组", "删除")
+        } else if (canCreateGroup) {
+            listOf("合并到新分组", "移动到其他分组", "删除")
         } else {
             listOf("移动到其他分组", "删除")
         }
@@ -1667,10 +1672,55 @@ class MainActivity : AppCompatActivity() {
                         showRenameBookDialog(it)
                     }
                     "移动到其他分组" -> showMoveSelectedShelfBooksToGroup()
+                    "合并到新分组" -> showMergeShelfBooksDialog(selectedBooks.map { it.id }.toSet())
                     "删除" -> confirmDeleteShelfSelection()
                 }
             }
             .show()
+    }
+
+    private fun showMergeShelfBooksDialog(bookIds: Set<Long>) {
+        val input = EditText(this).apply {
+            hint = "分组名称"
+            setSingleLine(true)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("合并到新分组")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("创建并移入", null)
+            .create()
+        dialog.setOnShowListener {
+            val confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            confirm.setOnClickListener {
+                val groupName = input.text.toString().trim()
+                if (groupName.isEmpty()) {
+                    input.error = "分组名称不能为空"
+                    return@setOnClickListener
+                }
+                confirm.isEnabled = false
+                cancel.isEnabled = false
+                dialog.setCancelable(false)
+                lifecycleScope.launch {
+                    try {
+                        BookGroupRepository.groupUngroupedBooks(database, bookIds, groupName)
+                        dialog.dismiss()
+                        exitShelfSelectionMode()
+                        Toast.makeText(this@MainActivity, "已将 ${bookIds.size} 本书移入「$groupName」", Toast.LENGTH_SHORT).show()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        input.error = error.message ?: "创建分组失败"
+                    } finally {
+                        confirm.isEnabled = true
+                        cancel.isEnabled = true
+                        dialog.setCancelable(true)
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun showMixedShelfSelectionActions() {
