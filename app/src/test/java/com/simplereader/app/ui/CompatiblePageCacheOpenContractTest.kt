@@ -32,7 +32,7 @@ class CompatiblePageCacheOpenContractTest {
     fun cachePreviewNeverBecomesAPartialReaderBook() {
         val reader = File("src/main/java/com/simplereader/app/ui/ReaderActivity.kt").readText()
         val start = reader.indexOf("private suspend fun showCachedBookImmediately(): Int?")
-        val end = reader.indexOf("private fun paginateAndDisplay(", start)
+        val end = reader.indexOf("private suspend fun showZeroProgressFirstPageImmediately()", start)
         assertTrue(start >= 0 && end > start)
         val preview = reader.substring(start, end)
 

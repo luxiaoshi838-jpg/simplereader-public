@@ -26,10 +26,11 @@ class ReaderCacheAndRestoreContractTest {
     @Test
     fun stableTextOffsetWinsOverDeviceSpecificPageNumber() {
         val reader = File("src/main/java/com/simplereader/app/ui/ReaderActivity.kt").readText()
-        val stableOffset = reader.indexOf("val stableOffset = preserveOffset")
+        val stableOffset = reader.indexOf("val stableOffset = queuedOffset ?: preserveOffset")
         val globalPageFallback = reader.indexOf("progress?.globalPageIndex != null", stableOffset)
         assertTrue(stableOffset >= 0)
         assertTrue(globalPageFallback > stableOffset)
+        assertTrue(reader.substring(stableOffset, globalPageFallback).contains("progress?.startOffset"))
         assertTrue(reader.contains("stableOffset != null -> paged.pageForOffset(stableOffset).globalPageIndex"))
     }
 

@@ -1818,12 +1818,13 @@ class ReaderActivity : AppCompatActivity() {
                 if (showingCatalog) {
                     val paged = readerBook
                     val visible = (paged?.chapters ?: chapters).filter { it.catalogVisible }
-                    val currentChapter = paged?.pages?.getOrNull(currentPageIndex)
-                        ?.let { paged.chapters[it.chapterIndex] }
+                    val currentChapter = paged?.let { book ->
+                        book.pages.getOrNull(currentPageIndex)?.let { book.chapters[it.chapterIndex] }
+                    }
                     val highlighted = visible.indexOfFirst { it.startOffset == currentChapter?.startOffset }
                     val rows = visible.map { chapter ->
-                        val page = paged?.pages?.lastOrNull()?.takeIf { chapter.startOffset < it.endOffset }
-                            ?.let { paged.pageForOffset(chapter.startOffset).globalPageIndex + 1 }
+                        val page = paged?.takeIf { chapter.startOffset < it.pages.last().endOffset }
+                            ?.pageForOffset(chapter.startOffset)?.globalPageIndex?.plus(1)
                         val total = paged?.takeIf { openingPages == null }?.pages?.size
                         ReaderCatalogRow(chapter.title, if (page == null) "页码计算中" else "第 $page/${total ?: "…"} 页")
                     }.ifEmpty { listOf(ReaderCatalogRow("暂无目录")) }
