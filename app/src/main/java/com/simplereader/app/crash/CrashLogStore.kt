@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
+import android.system.OsConstants
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
@@ -157,13 +158,11 @@ object CrashLogStore {
         val abnormal = newExits
             .filter { isActionableExit(it, packageLastUpdateTime) }
             .maxByOrNull { it.timestamp }
-        if (abnormal == null) {
-            newExits
-                .filter { isSilentBackgroundReclaim(it, packageLastUpdateTime) }
-                .maxByOrNull { it.timestamp }
-                ?.let { archiveSystemExitSilently(appContext, it, state, previousSessionMeta, memoryJournal, journal) }
-            return
-        }
+        newExits
+            .filter { isSilentBackgroundReclaim(it, packageLastUpdateTime) }
+            .maxByOrNull { it.timestamp }
+            ?.let { archiveSystemExitSilently(appContext, it, state, previousSessionMeta, memoryJournal, journal) }
+        if (abnormal == null) return
 
         val systemTrace = readExitTrace(abnormal)
         val section = buildString {
@@ -640,7 +639,7 @@ object CrashLogStore {
             builder.appendLine("阅读器状态：无可用快照")
             return
         }
-        builder.appendLine("阅读器状态：active=${state.active}")
+        builder.appendLine("最后保存的阅读器状态：active=${state.active}")
         builder.appendLine("bookId=${state.bookId}")
         builder.appendLine("page=${state.pageIndex + 1}/${state.totalPages}")
         builder.appendLine("sourceOffset=${state.sourceOffset}")
@@ -677,14 +676,22 @@ object CrashLogStore {
         packageLastUpdateTime: Long
     ): Boolean {
         if (packageLastUpdateTime > 0L && info.timestamp in 1 until packageLastUpdateTime) return false
-        val cachedOrWorse = info.importance >= ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
-        if (!cachedOrWorse) return false
-        return when (info.reason) {
-            ApplicationExitInfo.REASON_OTHER -> info.description.orEmpty().lowercase().contains("mem_pressure")
+        return isSilentBackgroundExit(info.reason, info.status, info.importance, info.description)
+    }
+
+    internal fun isSilentBackgroundExit(reason: Int, status: Int, importance: Int, description: String?): Boolean {
+        if (importance < ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED) return false
+        return when (reason) {
+            ApplicationExitInfo.REASON_OTHER -> description.orEmpty().contains("mem_pressure", ignoreCase = true)
             ApplicationExitInfo.REASON_LOW_MEMORY -> true
+            ApplicationExitInfo.REASON_SIGNALED -> status == OsConstants.SIGKILL
             else -> false
         }
     }
+
+    fun readSystemExitHistory(context: Context): String = runCatching {
+        systemExitHistoryFile(context).takeIf(File::isFile)?.readText(Charsets.UTF_8).orEmpty()
+    }.getOrDefault("")
 
     private fun archiveSystemExitSilently(
         context: Context,
@@ -695,9 +702,10 @@ object CrashLogStore {
         journal: String
     ) {
         val section = buildString {
-            appendLine("================ 后台系统回收（静默，不弹窗） ================")
+            appendLine("================ 后台系统退出（静默归档） ================")
             appendLine("退出时间：${formatTimestamp(info.timestamp)}")
             appendLine("退出原因：${exitReasonName(info.reason)} (${info.reason})")
+            appendLine("status：${info.status}")
             appendLine("importance：${info.importance}")
             appendLine("PSS：${info.pss} kB")
             appendLine("RSS：${info.rss} kB")

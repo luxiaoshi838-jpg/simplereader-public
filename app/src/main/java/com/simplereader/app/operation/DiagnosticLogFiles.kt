@@ -40,6 +40,7 @@ object DiagnosticLogFiles {
             ?: error("尚未设置崩溃日志文件夹")
         val entries = CrashLogStore.listCrashHistory(context)
         val pending = CrashLogStore.readPending(context).orEmpty()
+        val backgroundExits = CrashLogStore.readSystemExitHistory(context)
         val content = buildString {
             appendLine("简阅崩溃/异常日志导出")
             appendLine("导出时间：${displayTime(System.currentTimeMillis())}")
@@ -55,6 +56,11 @@ object DiagnosticLogFiles {
                 appendLine(CrashLogStore.readCrashHistoryEntry(context, entry.id).orEmpty())
             }
             if (pending.isBlank() && entries.isEmpty()) appendLine("暂无崩溃/异常日志")
+            if (backgroundExits.isNotBlank()) {
+                appendLine()
+                appendLine("================ 后台系统退出记录 ================")
+                appendLine(backgroundExits)
+            }
         }
         val name = "简阅_崩溃日志_${fileStamp()}.txt"
         writeDocument(context, tree, name, content, replace = false)
